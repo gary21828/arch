@@ -1,4 +1,3 @@
-
 # Arch Linux manual desktop setup scripts
 
 **Niri / MangoWM with Noctalia, plus Luciole and Thunar file managers**
@@ -27,7 +26,7 @@ Each script prints numbered steps with `[OK]` / `[FAIL]` checks, so you can veri
 - A normal user with a home directory and sudo rights (the scripts detect the user via `SUDO_USER`)
 - Run the scripts from a terminal with `sudo bash <script>` — they will ask for your password
 
-The scripts back up config files before editing them. Backups use `.bak` or `.bak.<timestamp>` suffixes.
+The scripts back up config files before editing them. Backups use `.bak` or `.bak.<timestamp>` suffixes. They also warn if they have to fall back from `$SUDO_USER` to the first normal user.
 
 ---
 
@@ -47,7 +46,7 @@ The scripts back up config files before editing them. Backups use `.bak` or `.ba
 
 ### `setup-niri-noctalia.sh`
 
-- Full `pacman -Syu`
+- Full `pacman -Syu` (with a clear warning before it runs) (with a clear warning before it runs)
 - Installs `niri`, `noctalia`, `ly`, `xdg-user-dirs`, `alacritty`, portals, and Wayland utilities
 - Creates the standard XDG folders (`~/Documents`, `~/Downloads`, etc.) and `~/.config/user-dirs.dirs`
 - Writes `~/.config/niri/config.kdl` from niri's shipped default config:
@@ -59,7 +58,7 @@ The scripts back up config files before editing them. Backups use `.bak` or `.ba
 
 ### `setup-mango-noctalia.sh`
 
-- Same base setup, but installs `mangowm` instead of niri
+- Same base setup, but installs `mangowm` instead of niri (includes the upgrade warning)
 - Writes `~/.config/mango/config.conf` from `/etc/mango/config.conf`:
   - `exec_once=noctalia`
   - `layer_animations=0`
@@ -73,10 +72,10 @@ The scripts back up config files before editing them. Backups use `.bak` or `.ba
 ### `setup-luciole.sh`
 
 - Installs the minimal Meson build toolchain plus `gvfs`, `udisks2` and `dosfstools`
-- Starts the udisks2 daemon and the user-session GVfs volume monitor (USB sticks, Trash)
-- Clones/builds Luciole from `https://github.com/noctalia-dev/luciole` into `~/luciole-src`
+- Starts the udisks2 daemon and the user-session GVfs volume monitor (USB sticks, Trash) when a session bus is available
+- Clones/builds Luciole from `https://github.com/noctalia-dev/luciole` into `~/luciole-src` (shallow clone on first run)
 - Installs to `/usr/local` (binary, desktop entry, icons, fonts, D-Bus/portal files)
-- Adds `Mod+E { spawn "luciole"; }` to `~/.config/niri/config.kdl` and validates it
+- Adds `Mod+E { spawn "luciole"; }` to `~/.config/niri/config.kdl` (with backup and tolerant insertion) and validates it
 - Verifies the binary, version, assets and `udisksctl status`
 
 Updating Luciole later is manual; the exact commands are printed at the end of the script.
@@ -86,8 +85,8 @@ Updating Luciole later is manual; the exact commands are printed at the end of t
 - Installs the full package list from `setup-thunar.txt`:
   `thunar gvfs gvfs-mtp thunar-volman tumbler ffmpegthumbnailer thunar-archive-plugin xarchiver gvfs-smb avahi gnome-keyring seahorse cifs-utils`
 - Creates `/etc/samba/smb.conf` if missing and loads the `cifs` kernel module
-- Enables `avahi-daemon`, `udisks2`, and the user GVfs services
-- Adds `spawn-at-startup "thunar" "--daemon"` and `Mod+E { spawn "thunar"; }` to the niri config
+- Enables `avahi-daemon`, `udisks2`, and the user GVfs services (when a session bus is present)
+- Adds `spawn-at-startup "thunar" "--daemon"` and `Mod+E { spawn "thunar"; }` to the niri config (replacing any previous Mod+E bind, with backup and tolerant insertion)
 - Validates the niri config and verifies all services
 
 This is the heaviest script: the package list adds roughly 85 packages on a minimal system, mainly from FFmpeg codecs and Samba client libraries. A lean alternative is noted in the script footer: `sudo pacman -S --needed thunar gvfs thunar-volman`.
@@ -176,9 +175,10 @@ Replace `ttyX` with the TTY ly is using (check with `systemctl list-units 'ly@tt
 
 ## Notes and limitations
 
-- Re-running a compositor script **rewrites the config from the distro default**. Any manual edits you made are preserved only in the `.bak.<timestamp>` backup; the script then re-applies its own Noctalia changes.
-- The file-manager scripts only add a `Super+E` bind to the **niri** config. Mango requires a manual bind as shown above.
-- Luciole is installed under `/usr/local`, so pacman does not track it. Update it with the commands printed by `setup-luciole.sh`.
+- Re-running a compositor script (`setup-niri-noctalia.sh` or `setup-mango-noctalia.sh`) still starts from the distro default config and re-applies the Noctalia changes. Manual edits outside those changes are preserved only in the `.bak.<timestamp>` backup. The Noctalia integration blocks themselves are now idempotent (they are only added if their marker comments are missing).
+- The file-manager scripts (`setup-luciole.sh` and `setup-thunar.sh`) only add a `Super+E` bind to the **niri** config. They skip the insertion cleanly if no `binds {` block is found, and they are idempotent for the keybind itself. Mango requires a manual bind as shown above.
+- Luciole is installed under `/usr/local`, so pacman does not track it. Update it with the commands printed by `setup-luciole.sh`. The first clone is now shallow (`--depth 1`) for faster installs.
 - `setup-thunar.sh` keeps the large package list from `setup-thunar.txt` intentionally; see its footer for the minimal variant.
+- User-level GVfs services are only started when a session bus is present. If you run the file-manager scripts before logging into a graphical session, re-run them after login for full USB/Trash support.
 - Benign Noctalia log warnings (fprintd, BlueZ, upower, NetworkManager/iwd, weather DNS) are expected on a minimal system and do not affect the desktop.
 - All scripts require root via `sudo`; they will not work when run as a normal user without it.
