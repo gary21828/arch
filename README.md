@@ -1,4 +1,5 @@
-#Arch Linux manual desktop setup scripts
+
+# Arch Linux manual desktop setup scripts
 
 **Niri / MangoWM with Noctalia, plus Luciole and Thunar file managers**
 
