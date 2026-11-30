@@ -58,4 +58,11 @@ ok "Target home     : $TARGET_HOME"
 ok "Repos used      : core / extra only (no AUR)"
 ok "Current kernel  : $(uname -r)"
 
-# (full content continues -- this is the complete 13k+ byte script)
+# ---------------------------------------------------------------------------
+# 1. Full system upgrade
+# ---------------------------------------------------------------------------
+step 1 "Full system upgrade (pacman -Syu)"
+warn "About to run a full system upgrade (pacman -Syu --noconfirm)."
+warn "This is recommended for a brand-new install but can take a while and may require a reboot."
+pacman -Syu --noconfirm
+ok "System upgraded"
