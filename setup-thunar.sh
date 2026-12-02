@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Thunar setup for the Niri + Noctalia desktop (converted from setup-thunar.txt)
+# Thunar setup for the Niri / MangoWM + Noctalia desktop (converted from setup-thunar.txt)
 #
 # Usage: sudo bash setup-thunar.sh
 #
@@ -9,9 +9,9 @@
 #      (cifs-utils is listed explicitly; gvfs-smb already pulls it in)
 #   2. Prepare the Samba client prerequisites (/etc/samba/smb.conf + cifs module)
 #   3. Enable avahi-daemon (and udisks2 / GVfs for removable media)
-#   4. Add `spawn-at-startup "thunar" "--daemon"` to niri
-#   5. Bind Mod+E to Thunar (replacing any previous Mod+E bind)
-#   6. Validate the niri config and verify the result
+#   4. Add a Thunar daemon autostart and bind Super+E to Thunar in niri
+#      and/or MangoWM (replacing any previous Super+E bind)
+#   5. Validate the config(s) and verify the result
 #
 # NOTE: the package list from setup-thunar.txt is intentionally kept intact.
 # It is large (~85 new packages here) mainly because ffmpegthumbnailer pulls
@@ -37,6 +37,7 @@ step 0 "Preflight"
 TARGET_USER="${SUDO_USER:-}"
 if [[ -z "$TARGET_USER" || "$TARGET_USER" == "root" ]]; then
     TARGET_USER="$(awk -F: '$3 >= 1000 && $3 < 65534 { print $1; exit }' /etc/passwd)"
+    warn "No reliable SUDO_USER; fell back to '$TARGET_USER'. Verify this is correct."
 fi
 [[ -n "$TARGET_USER" ]] || fail "Could not determine target user"
 getent passwd "$TARGET_USER" >/dev/null || fail "User '$TARGET_USER' not found"
@@ -48,7 +49,11 @@ TARGET_GROUP="$(id -gn "$TARGET_USER")"
 TARGET_UID="$(id -u "$TARGET_USER")"
 RUNTIME_DIR="/run/user/$TARGET_UID"
 BUS="unix:path=$RUNTIME_DIR/bus"
-[[ -S "$RUNTIME_DIR/bus" ]] || warn "Session bus socket $RUNTIME_DIR/bus not found yet"
+
+if [[ ! -S "$RUNTIME_DIR/bus" ]]; then
+    warn "Session bus socket $RUNTIME_DIR/bus not found."
+    warn "Log into a graphical session as '$TARGET_USER' first, then re-run for full gvfs support."
+fi
 
 ok "Target user: $TARGET_USER ($TARGET_HOME)"
 
@@ -112,61 +117,119 @@ ok "avahi-daemon.service : $(systemctl is-active avahi-daemon.service)"
 systemctl enable --now udisks2.service
 ok "udisks2.service      : $(systemctl is-active udisks2.service)"
 
-runuser -u "$TARGET_USER" -- env XDG_RUNTIME_DIR="$RUNTIME_DIR" \
-    DBUS_SESSION_BUS_ADDRESS="$BUS" HOME="$TARGET_HOME" \
-    systemctl --user daemon-reload
-
-for svc in gvfs-daemon.service gvfs-udisks2-volume-monitor.service; do
+# Only attempt user services if the session bus exists
+if [[ -S "$RUNTIME_DIR/bus" ]]; then
     runuser -u "$TARGET_USER" -- env XDG_RUNTIME_DIR="$RUNTIME_DIR" \
         DBUS_SESSION_BUS_ADDRESS="$BUS" HOME="$TARGET_HOME" \
-        systemctl --user enable --now "$svc" || warn "Could not start $svc"
-    STATE="$(runuser -u "$TARGET_USER" -- env XDG_RUNTIME_DIR="$RUNTIME_DIR" \
-        DBUS_SESSION_BUS_ADDRESS="$BUS" HOME="$TARGET_HOME" \
-        systemctl --user is-active "$svc" 2>/dev/null || true)"
-    ok "$svc : $STATE"
-done
+        systemctl --user daemon-reload
 
-# ---------------------------------------------------------------------------
-# 4. Configure niri
-# ---------------------------------------------------------------------------
-step 4 "Add Thunar autostart and Mod+E bind to niri"
-CFG="$TARGET_HOME/.config/niri/config.kdl"
-if [[ ! -f "$CFG" ]]; then
-    fail "$CFG not found -- run setup-niri-noctalia.sh first"
-fi
-
-cp -a "$CFG" "${CFG}.bak.$(date +%Y%m%d%H%M%S)"
-warn "Existing niri config backed up: ${CFG}.bak.*"
-
-# Start Thunar as a daemon at compositor startup (needed by thunar-volman).
-if grep -q '^spawn-at-startup "thunar" "--daemon"$' "$CFG"; then
-    ok "Thunar autostart already present"
+    for svc in gvfs-daemon.service gvfs-udisks2-volume-monitor.service; do
+        runuser -u "$TARGET_USER" -- env XDG_RUNTIME_DIR="$RUNTIME_DIR" \
+            DBUS_SESSION_BUS_ADDRESS="$BUS" HOME="$TARGET_HOME" \
+            systemctl --user enable --now "$svc" || warn "Could not start $svc"
+        STATE="$(runuser -u "$TARGET_USER" -- env XDG_RUNTIME_DIR="$RUNTIME_DIR" \
+            DBUS_SESSION_BUS_ADDRESS="$BUS" HOME="$TARGET_HOME" \
+            systemctl --user is-active "$svc" 2>/dev/null || true)"
+        ok "$svc : $STATE"
+    done
 else
-    printf '%s\n' 'spawn-at-startup "thunar" "--daemon"' >> "$CFG"
-    ok "Autostart line added"
+    warn "Skipping user gvfs services (no active session bus). Re-run after logging in."
 fi
 
-# Remove any existing Mod+E bind (e.g. Luciole) so there is no conflict.
-# The pattern deliberately does NOT match Mod+Escape.
-sed -i -E '/^[[:space:]]*Mod\+E([ {]|$)/d' "$CFG"
-
-SNIPPET="$(mktemp)"
-printf '    Mod+E { spawn "thunar"; }\n' > "$SNIPPET"
-sed -i '/^binds {$/r '"$SNIPPET" "$CFG"
-rm -f "$SNIPPET"
-chown "$TARGET_USER:$TARGET_GROUP" "$CFG"
-chmod 644 "$CFG"
-
-grep -nE 'spawn-at-startup "thunar"|Mod\+E \{' "$CFG" | sed 's/^/    /'
-
 # ---------------------------------------------------------------------------
-# 5. Validate the config
+# 4. Configure the compositor (niri and/or MangoWM)
 # ---------------------------------------------------------------------------
-step 5 "Validate niri configuration"
-if ! runuser -u "$TARGET_USER" -- niri validate -c "$CFG"; then
-    fail "niri validate reported errors -- see output above"
+step 4 "Add Thunar autostart and Super+E bind (niri and/or MangoWM)"
+
+CFG="$TARGET_HOME/.config/niri/config.kdl"
+MANGO_CFG="$TARGET_HOME/.config/mango/config.conf"
+FOUND_WM=0
+
+# --- niri ------------------------------------------------------------------
+if [[ -f "$CFG" ]]; then
+    FOUND_WM=1
+
+    cp -a "$CFG" "${CFG}.bak.$(date +%Y%m%d%H%M%S)"
+    warn "Existing niri config backed up: ${CFG}.bak.*"
+
+    # Start Thunar as a daemon at compositor startup (needed by thunar-volman).
+    if grep -q '^spawn-at-startup "thunar" "--daemon"$' "$CFG"; then
+        ok "niri: Thunar autostart already present"
+    else
+        printf '%s\n' 'spawn-at-startup "thunar" "--daemon"' >> "$CFG"
+        ok "niri: autostart line added"
+    fi
+
+    # Remove any existing Mod+E bind (e.g. Luciole) so there is no conflict.
+    # The pattern deliberately does NOT match Mod+Escape.
+    sed -i -E '/^[[:space:]]*Mod\+E([ {]|$)/d' "$CFG"
+
+    SNIPPET="$(mktemp)"
+    printf '    Mod+E { spawn "thunar"; }\n' > "$SNIPPET"
+    if grep -q '^[[:space:]]*binds[[:space:]]*{$' "$CFG"; then
+        sed -i '/^[[:space:]]*binds[[:space:]]*{$/r '"$SNIPPET" "$CFG"
+        ok "niri: Mod+E bind added"
+    else
+        warn "niri: could not find a 'binds {' block -- add the Mod+E bind manually"
+    fi
+    rm -f "$SNIPPET"
+    chown "$TARGET_USER:$TARGET_GROUP" "$CFG"
+    chmod 644 "$CFG"
+
+    grep -nE 'spawn-at-startup "thunar"|Mod\+E \{' "$CFG" | sed 's/^/    /'
 fi
-ok "niri config is valid"
+
+# --- MangoWM ---------------------------------------------------------------
+if [[ -f "$MANGO_CFG" ]]; then
+    FOUND_WM=1
+
+    cp -a "$MANGO_CFG" "${MANGO_CFG}.bak.$(date +%Y%m%d%H%M%S)"
+    warn "Existing Mango config backed up: ${MANGO_CFG}.bak.*"
+
+    # Thunar's daemon mode is needed by thunar-volman for USB auto-mounting.
+    if grep -qE '^[[:space:]]*exec_once=thunar([[:space:]]|$)' "$MANGO_CFG"; then
+        ok "Mango: Thunar autostart already present"
+    else
+        printf 'exec_once=thunar --daemon\n' >> "$MANGO_CFG"
+        ok "Mango: autostart line added"
+    fi
+
+    # Replace any existing Super+E bind (e.g. Luciole) to avoid a conflict.
+    if grep -qE '^[[:space:]]*bind=SUPER,e,spawn,thunar([[:space:]]|$)' "$MANGO_CFG"; then
+        ok "Mango: Super+E bind already present"
+    else
+        sed -i -E '/^[[:space:]]*bind=SUPER,e,/d' "$MANGO_CFG"
+        printf 'bind=SUPER,e,spawn,thunar\n' >> "$MANGO_CFG"
+        ok "Mango: Super+E bind added (reload with Super+R or restart Mango)"
+    fi
+    chown "$TARGET_USER:$TARGET_GROUP" "$MANGO_CFG"
+    chmod 644 "$MANGO_CFG"
+
+    grep -nE 'exec_once=thunar|bind=SUPER,e,spawn,thunar' "$MANGO_CFG" | sed 's/^/    /'
+fi
+
+if [[ "$FOUND_WM" -eq 0 ]]; then
+    fail "Neither $CFG nor $MANGO_CFG found -- run setup-niri-noctalia.sh or setup-mango-noctalia.sh first"
+fi
+
+# ---------------------------------------------------------------------------
+# 5. Validate the compositor config(s)
+# ---------------------------------------------------------------------------
+step 5 "Validate compositor configuration"
+
+if [[ -f "$CFG" ]]; then
+    if ! runuser -u "$TARGET_USER" -- niri validate -c "$CFG"; then
+        fail "niri validate reported errors -- see output above"
+    fi
+    ok "niri config is valid"
+fi
+
+if [[ -f "$MANGO_CFG" ]]; then
+    if ! runuser -u "$TARGET_USER" -- mango -c "$MANGO_CFG" -p; then
+        fail "mango -p reported errors -- see output above"
+    fi
+    ok "Mango config is valid"
+fi
 
 # ---------------------------------------------------------------------------
 # 6. Verification
@@ -180,18 +243,29 @@ printf '    %s\n' "smb.conf        : $([[ -f /etc/samba/smb.conf ]] && echo pres
 printf '    %s\n' "cifs module     : $(grep -q '^cifs' /proc/modules && echo loaded || echo 'not loaded (loads at boot)')"
 printf '    %s\n' "avahi-daemon    : $(systemctl is-active avahi-daemon.service 2>/dev/null || echo unknown)"
 printf '    %s\n' "udisks2         : $(systemctl is-active udisks2.service 2>/dev/null || echo unknown)"
-printf '    %s\n' "niri validate   : $(runuser -u "$TARGET_USER" -- niri validate -c "$CFG" >/dev/null 2>&1 && echo PASS || echo FAIL)"
+
+if [[ -f "$CFG" ]]; then
+    printf '    %s\n' "niri validate   : $(runuser -u "$TARGET_USER" -- niri validate -c "$CFG" >/dev/null 2>&1 && echo PASS || echo FAIL)"
+    grep -qE '^[[:space:]]*Mod\+E([[:space:]]|\{).*spawn "thunar"' "$CFG" \
+        && ok "niri Super+E bind -> thunar"
+fi
+if [[ -f "$MANGO_CFG" ]]; then
+    printf '    %s\n' "mango -p        : $(runuser -u "$TARGET_USER" -- mango -c "$MANGO_CFG" -p >/dev/null 2>&1 && echo PASS || echo FAIL)"
+    grep -qE '^[[:space:]]*bind=SUPER,e,spawn,thunar([[:space:]]|$)' "$MANGO_CFG" \
+        && ok "Mango Super+E bind -> thunar"
+fi
 
 cat <<EOF
 
 \033[1;32mDone.\033[0m
 
-- Thunar installed; Mod+E opens it.
-- Thunar autostarts in daemon mode on the next niri login (needed for
+- Thunar installed; Super+E opens it in niri and/or MangoWM.
+- Thunar autostarts in daemon mode on the next login (needed for
   thunar-volman to auto-mount USB sticks).
 - To apply the autostart right now: log out and back in, or run manually:
     thunar --daemon &
-  (niri's 'reload-config' does not re-run spawn-at-startup.)
+  (niri's 'reload-config' does not re-run spawn-at-startup; in Mango,
+   reload the config with Super+R or restart Mango.)
 
 SMB network shares:
   In Thunar press Ctrl+L and enter:  smb://servername/share
