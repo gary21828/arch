@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# Toggle Thunar (GTK3) between dark and light theme.
+#
+# GTK3 on Wayland/niri reads ~/.config/gtk-3.0/settings.ini. The dark variant
+# is selected with gtk-application-prefer-dark-theme=true while keeping the
+# theme name plain "Adwaita" ("Adwaita:dark" is treated as a literal name and
+# falls back to light). Thunar runs as a daemon, so it must be restarted for
+# the new settings to be picked up.
+
+set -euo pipefail
+
+SETTINGS_FILE="$HOME/.config/gtk-3.0/settings.ini"
+MODE="${1:-toggle}"
+
+is_dark() {
+    grep -Eq '^[[:space:]]*gtk-application-prefer-dark-theme[[:space:]]*=[[:space:]]*true[[:space:]]*$' \
+        "$SETTINGS_FILE" 2>/dev/null
+}
+
+write_theme() {
+    local dark="$1"
+
+    mkdir -p "$(dirname "$SETTINGS_FILE")"
+    cat > "$SETTINGS_FILE" <<EOF
+[Settings]
+gtk-theme-name = Adwaita
+gtk-icon-theme-name = Adwaita
+gtk-font-name = Adwaita Sans 11
+gtk-application-prefer-dark-theme = $dark
+EOF
+
+    if command -v gsettings >/dev/null 2>&1; then
+        gsettings set org.gnome.desktop.interface gtk-theme 'Adwaita'
+        if [ "$dark" = "true" ]; then
+            gsettings set org.gnome.desktop.interface color-scheme 'prefer-dark'
+        else
+            gsettings set org.gnome.desktop.interface color-scheme 'prefer-light'
+        fi
+    fi
+}
+
+restart_thunar() {
+    if pgrep -x thunar >/dev/null 2>&1; then
+        pkill -x thunar || true
+        sleep 1
+    fi
+    if command -v thunar >/dev/null 2>&1; then
+        # Detached so the daemon survives the script/terminal exiting.
+        setsid -f thunar --daemon >/dev/null 2>&1 || true
+    fi
+}
+
+case "$MODE" in
+    dark)
+        write_theme true
+        ;;
+    light)
+        write_theme false
+        ;;
+    toggle)
+        if is_dark; then
+            write_theme false
+        else
+            write_theme true
+        fi
+        ;;
+    status)
+        if is_dark; then
+            echo "dark"
+        else
+            echo "light"
+        fi
+        exit 0
+        ;;
+    *)
+        echo "Usage: $(basename "$0") [dark|light|toggle|status]" >&2
+        exit 2
+        ;;
+esac
+
+restart_thunar
+if is_dark; then
+    echo "Thunar theme: dark"
+else
+    echo "Thunar theme: light"
+fi
