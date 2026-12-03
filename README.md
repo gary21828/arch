@@ -18,6 +18,7 @@ Each script prints numbered steps with `[OK]` / `[FAIL]` checks, so you can veri
 | `setup-umbriel-noctalia.sh` | Ly + **Umbriel** + Luciole + Noctalia (AUR via yay) | `sudo bash setup-umbriel-noctalia.sh` |
 | `setup-luciole.sh` | Build/install **Luciole** from source + removable-media support | `sudo bash setup-luciole.sh` |
 | `setup-thunar.sh` | Install **Thunar** with helpers, Samba/USB/thumbnail support, and keybinds | `sudo bash setup-thunar.sh` |
+| `thunar-theme` | Toggle Thunar (GTK3) between dark and light theme | `./thunar-theme [dark\|light\|toggle\|status]` |
 
 ---
 
@@ -26,9 +27,9 @@ Each script prints numbered steps with `[OK]` / `[FAIL]` checks, so you can veri
 - Minimal Arch Linux install with `pacman`, `systemd`, `sudo` and network access
 - `[extra]` enabled in `/etc/pacman.conf`
 - A normal user with a home directory and sudo rights (scripts detect the user via `SUDO_USER`)
-- Run the scripts from a terminal with `sudo bash <script>`
+- Run the setup scripts from a terminal with `sudo bash <script>`
 
-The scripts back up config files before editing them (`.bak` or `.bak.<timestamp>`). They also warn if they have to fall back from `$SUDO_USER` to the first normal user.
+The setup scripts back up config files before editing them (`.bak` or `.bak.<timestamp>`). They also warn if they have to fall back from `$SUDO_USER` to the first normal user.
 
 ---
 
@@ -43,6 +44,7 @@ The scripts back up config files before editing them (`.bak` or `.bak.<timestamp
 3. **Add a file manager** if you didn't use the Umbriel script:
    - `setup-luciole.sh` (source build), or
    - `setup-thunar.sh`
+4. Optionally use `thunar-theme` to switch Thunar between dark and light.
 
 > The file-manager scripts add a Super+E bind for Niri and MangoWM. Labwc and Umbriel configs already include their own binds where applicable.
 
@@ -72,6 +74,9 @@ Clones and builds Luciole from source into `/usr/local`. Adds Super+E bind for N
 **`setup-thunar.sh`**  
 Installs Thunar + helpers, Samba/USB/thumbnail support, and Super+E binds for Niri and MangoWM. Starts user GVfs services only when a session bus is present.
 
+**`thunar-theme`**  
+Toggles Thunar between dark and light by writing `~/.config/gtk-3.0/settings.ini` (`gtk-application-prefer-dark-theme`) and restarting the Thunar daemon. Also updates GNOME color-scheme via `gsettings` when available. Supports `dark`, `light`, `toggle` (default), and `status`.
+
 ---
 
 ## Verification commands
@@ -92,6 +97,7 @@ systemctl is-enabled ly@tty2.service
 # File managers
 luciole --version
 thunar --version
+./thunar-theme status
 
 # Logs
 tail -f ~/.cache/noctalia/noctalia.log
@@ -123,4 +129,4 @@ Replace `ttyX` with the TTY ly is using (`systemctl list-units 'ly@tty*.service'
 - User-level GVfs services are only started when a session bus is present. Re-run file-manager scripts after login if needed.
 - Umbriel is still young; configuration keys and behavior may change between updates. Check https://docs.noctalia.dev/umbriel/ if something looks different.
 - Benign Noctalia log warnings (fprintd, BlueZ, upower, NetworkManager/iwd, weather DNS) are expected on a minimal system.
-- All scripts require root via `sudo`.
+- Setup scripts require root via `sudo`. `thunar-theme` runs as the normal user.
