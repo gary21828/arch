@@ -15,12 +15,17 @@
 #   4. Prepare user config directories and XDG folders
 #   5. Write ~/.config/umbriel/config.toml with the full Noctalia integration
 #   6. Validate the installed session, binaries and config
-#   7. Enable ly on a free TTY
+#   7. Optionally enable Ly for the next boot (--enable-ly)
 #   8. Print verification / next steps
 #
 set -euo pipefail
 
 export LC_ALL=C
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib/desktop-setup.sh
+source "$SCRIPT_DIR/lib/desktop-setup.sh"
+parse_desktop_flags "$@"
 
 step() { printf '\n\033[1;34m==> STEP %s: %s\033[0m\n' "$1" "$2"; }
 ok()   { printf '    \033[1;32m[OK]\033[0m %s\n' "$*"; }
@@ -135,38 +140,34 @@ fi
 # 5. Prepare user config directories and XDG folders
 # ---------------------------------------------------------------------------
 step 5 "Prepare directories and XDG user folders"
-install -d -m 755 -o "$TARGET_USER" -g "$TARGET_GROUP" \
+as_target install -d -m 755 \
     "$TARGET_HOME/.config/umbriel" \
     "$TARGET_HOME/.config/noctalia" \
     "$TARGET_HOME/.local/state" \
     "$TARGET_HOME/Pictures/Screenshots"
 
 # Ensure ~/.config exists with correct ownership
-install -d -m 755 -o "$TARGET_USER" -g "$TARGET_GROUP" "$TARGET_HOME/.config"
+as_target install -d -m 755 "$TARGET_HOME/.config"
 
 runuser -u "$TARGET_USER" -- env HOME="$TARGET_HOME" LANG="${LANG:-C}" \
     xdg-user-dirs-update
 
 for d in Desktop Documents Downloads Music Pictures Public Templates Videos; do
     [[ -d "$TARGET_HOME/$d" ]] || fail "Folder ~/$d was not created"
-    ok "~/$d"
+    ok "$TARGET_HOME/$d"
 done
 ok "XDG folders and config directories ready"
 
 # ---------------------------------------------------------------------------
 # 6. Write Umbriel config with Noctalia integration
 # ---------------------------------------------------------------------------
-step 6 "Write ~/.config/umbriel/config.toml"
+step 6 "Stage and validate Umbriel configuration"
 CFG="$TARGET_HOME/.config/umbriel/config.toml"
-
-if [[ -f "$CFG" ]]; then
-    cp -a "$CFG" "${CFG}.bak.$(date +%Y%m%d%H%M%S)"
-    warn "Existing config backed up"
-fi
-
-# Minimal config based on the official Noctalia + Umbriel integration guide:
-# https://docs.noctalia.dev/noctalia/compositor-settings/umbriel
-cat > "$CFG" <<'EOF'
+write_umbriel_config() (
+    dest="$1"
+    stage="$(mktemp -- "${dest%/*}/.umbriel-setup.XXXXXX.${dest##*.}")"
+    trap 'rm -f -- "$stage"' EXIT
+    cat > "$stage" <<'EOF'
 [general]
 autostart = ["noctalia"]
 mod_key = "Super"
@@ -230,15 +231,16 @@ blur = true
 blur_ignore_alpha = 0.6
 blur_optimized = false
 EOF
-
-chown "$TARGET_USER:$TARGET_GROUP" "$CFG"
-chmod 644 "$CFG"
-ok "Umbriel config written: $CFG"
+    umbriel config validate -c "$stage"
+    publish_user_config "$stage" "$dest" 644
+)
+as_target_writer write_umbriel_config "$CFG" || fail "Umbriel config setup failed; see diagnostics above"
+ok "Validated config written: $CFG"
 
 # ---------------------------------------------------------------------------
 # 7. Validate the Umbriel installation and config
 # ---------------------------------------------------------------------------
-step 7 "Validate Umbriel installation and config"
+step 7 "Verify Umbriel installation"
 
 [[ -f /usr/share/wayland-sessions/umbriel.desktop ]] \
     || fail "/usr/share/wayland-sessions/umbriel.desktop missing (ly needs it)"
@@ -253,59 +255,17 @@ for bin in umbriel noctalia luciole alacritty; do
     ok "$bin -> $(command -v "$bin")"
 done
 
-if ! runuser -u "$TARGET_USER" -- umbriel config validate -c "$CFG"; then
-    fail "umbriel config validate reported errors -- see diagnostics above"
-fi
-ok "Umbriel config is valid"
-
 # ---------------------------------------------------------------------------
-# 8. Enable ly on a free TTY
+# 8. Optionally switch the next boot to Ly
 # ---------------------------------------------------------------------------
-step 8 "Configure ly display manager"
-
-LY_TTY=""
-ACTIVE_LY="$(systemctl list-units --type=service --state=active --no-legend 'ly@tty*.service' 2>/dev/null | awk '{print $1}' | head -1)"
-if [[ -n "$ACTIVE_LY" ]]; then
-    LY_TTY="${ACTIVE_LY#ly@tty}"
-    LY_TTY="${LY_TTY%.service}"
-    ok "Reusing active ly instance: ly@tty${LY_TTY}.service"
-elif systemctl is-enabled --quiet ly@tty2.service 2>/dev/null; then
-    LY_TTY=2
-    ok "Reusing enabled ly@tty2.service"
+step 8 "Login manager"
+if [[ "$ENABLE_LY" == true ]]; then
+    switch_to_ly || fail "Ly was not switched successfully; see diagnostics above"
+    LOGIN_NEXT="Keep a recovery TTY available, then reboot and select Umbriel in Ly."
 else
-    LY_TTY=2
-    CURRENT_TTY="$(tty | grep -oE '[0-9]+$' || true)"
-    if [[ "$CURRENT_TTY" == "$LY_TTY" ]]; then
-        LY_TTY=3
-        warn "Current terminal is tty${CURRENT_TTY}; using tty${LY_TTY} for ly instead"
-    fi
+    ok "Current login services left unchanged"
+    LOGIN_NEXT="Select Umbriel in your existing display manager, or start it from a TTY. To switch to Ly, rerun with --enable-ly."
 fi
-
-for dm in lightdm sddm gdm lxdm xdm slim greetd; do
-    if systemctl list-unit-files "${dm}.service" 2>/dev/null | grep -q "${dm}.service"; then
-        systemctl disable "${dm}.service" >/dev/null 2>&1 || true
-        ok "Disabled conflicting display manager: $dm"
-    fi
-done
-
-LY_CFG=/etc/ly/config.ini
-if [[ -f "$LY_CFG" ]]; then
-    [[ -f "${LY_CFG}.bak" ]] || cp -a "$LY_CFG" "${LY_CFG}.bak"
-    if grep -q '^box_title = ' "$LY_CFG"; then
-        sed -i -E 's|^box_title = .*|box_title = "Umbriel + Noctalia"|' "$LY_CFG"
-    else
-        printf '%s\n' 'box_title = "Umbriel + Noctalia"' >> "$LY_CFG"
-    fi
-    ok "ly config tuned"
-else
-    warn "$LY_CFG not found; ly will use its built-in defaults"
-fi
-
-systemctl enable "ly@tty${LY_TTY}.service"
-systemctl disable "getty@tty${LY_TTY}.service" 2>/dev/null || true
-systemctl disable "autovt@tty${LY_TTY}.service" 2>/dev/null || true
-ok "Enabled  : ly@tty${LY_TTY}.service"
-ok "Disabled : getty@tty${LY_TTY}.service"
 
 # ---------------------------------------------------------------------------
 # 9. Final verification
@@ -315,7 +275,6 @@ printf '    %s\n' "umbriel binary : $(command -v umbriel || echo MISSING)"
 printf '    %s\n' "noctalia       : $(command -v noctalia || echo MISSING)"
 printf '    %s\n' "luciole        : $(command -v luciole || echo MISSING)"
 printf '    %s\n' "yay            : $(command -v yay || echo MISSING)"
-printf '    %s\n' "ly service     : $(systemctl is-enabled "ly@tty${LY_TTY}.service" 2>/dev/null || echo unknown)"
 
 GREEN=$'\033[1;32m'
 RESET=$'\033[0m'
@@ -324,10 +283,8 @@ cat <<EOF
 ${GREEN}Setup complete.${RESET}
 
 Next steps:
-  1. Reboot:              sudo reboot
-  2. At the ly login screen, log in as '${TARGET_USER}' and select 'Umbriel'
-     from the session menu.
-  3. Noctalia autostarts via the autostart array in ~/.config/umbriel/config.toml
+  $LOGIN_NEXT
+  Noctalia autostarts via the autostart array in ~/.config/umbriel/config.toml
 
 Useful binds:
   Super+Space / Super+D   Noctalia launcher

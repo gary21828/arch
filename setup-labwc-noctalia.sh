@@ -17,12 +17,17 @@
 #   5. Create the standard XDG user folders (~/Documents, ~/Downloads, ...)
 #   6. Write ~/.config/labwc/rc.xml and autostart (Noctalia integration)
 #   7. Validate the XML config
-#   8. Enable ly on a free TTY and disable that TTY's getty
+#   8. Optionally enable Ly for the next boot (--enable-ly)
 #   9. Print verification / next steps
 #
 set -euo pipefail
 
 export LC_ALL=C
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib/desktop-setup.sh
+source "$SCRIPT_DIR/lib/desktop-setup.sh"
+parse_desktop_flags "$@"
 
 step() { printf '\n\033[1;34m==> STEP %s: %s\033[0m\n' "$1" "$2"; }
 ok()   { printf '    \033[1;32m[OK]\033[0m %s\n' "$*"; }
@@ -44,7 +49,6 @@ fi
 getent passwd "$TARGET_USER" >/dev/null || fail "User '$TARGET_USER' not found"
 
 TARGET_HOME="$(getent passwd "$TARGET_USER" | cut -d: -f6)"
-TARGET_GROUP="$(id -gn "$TARGET_USER")"
 [[ -d "$TARGET_HOME" ]] || fail "Home directory '$TARGET_HOME' does not exist"
 
 grep -q '^\[extra\]' /etc/pacman.conf || warn "[extra] repo not found in /etc/pacman.conf"
@@ -117,7 +121,7 @@ pacman -Q labwc noctalia ly xdg-user-dirs | sed 's/^/    /'
 # 4. Prepare user config directories
 # ---------------------------------------------------------------------------
 step 4 "Prepare user config directories"
-install -d -m 755 -o "$TARGET_USER" -g "$TARGET_GROUP" \
+as_target install -d -m 755 \
     "$TARGET_HOME/.config/labwc" \
     "$TARGET_HOME/.config/noctalia" \
     "$TARGET_HOME/.local/state" \
@@ -130,7 +134,7 @@ ok "Config directories ready"
 step 5 "Create standard XDG user folders"
 
 # Ensure ~/.config exists and is owned by the target user
-install -d -m 755 -o "$TARGET_USER" -g "$TARGET_GROUP" "$TARGET_HOME/.config"
+as_target install -d -m 755 "$TARGET_HOME/.config"
 
 # On a fresh install xdg-user-dirs-update creates the standard folders. On a
 # re-run it may reset missing custom directories to $HOME, so only enforce the
@@ -143,37 +147,31 @@ runuser -u "$TARGET_USER" -- env HOME="$TARGET_HOME" LANG="${LANG:-C}" \
 
 for d in Desktop Documents Downloads Music Pictures Public Templates Videos; do
     if [[ -d "$TARGET_HOME/$d" ]]; then
-        ok "~/$d"
+        ok "$TARGET_HOME/$d"
     elif [[ "$FIRST_RUN" == true ]]; then
         fail "Folder ~/$d was not created"
     else
-        warn "~/$d is missing; existing user-dirs.dirs left unchanged"
+        warn "$TARGET_HOME/$d is missing; existing user-dirs.dirs left unchanged"
     fi
 done
 [[ -f "$TARGET_HOME/.config/user-dirs.dirs" ]] \
-    || fail "~/.config/user-dirs.dirs was not created"
-ok "~/.config/user-dirs.dirs written"
+    || fail "$TARGET_HOME/.config/user-dirs.dirs was not created"
+ok "$TARGET_HOME/.config/user-dirs.dirs written"
 awk '/XDG_/ && n++ < 10 { print "    " $0 }' "$TARGET_HOME/.config/user-dirs.dirs"
 
 # ---------------------------------------------------------------------------
 # 6. Write Labwc config
 # ---------------------------------------------------------------------------
-step 6 "Write ~/.config/labwc/rc.xml and autostart"
+step 6 "Stage and validate Labwc configuration"
 CFG="$TARGET_HOME/.config/labwc/rc.xml"
-AUTOSTART="$TARGET_HOME/.config/labwc/autostart"
-
-# Back up existing configs
-if [[ -f "$CFG" ]]; then
-    cp -a "$CFG" "${CFG}.bak.$(date +%Y%m%d%H%M%S)"
-    warn "Existing rc.xml backed up"
-fi
-if [[ -f "$AUTOSTART" ]]; then
-    cp -a "$AUTOSTART" "${AUTOSTART}.bak.$(date +%Y%m%d%H%M%S)"
-    warn "Existing autostart backed up"
-fi
-
-# Minimal Noctalia-friendly rc.xml (based on official Noctalia docs)
-cat > "$CFG" <<'EOF'
+write_labwc_config() (
+    dest="$1"
+    stage="$(mktemp -- "${dest%/*}/.labwc-setup.XXXXXX.${dest##*.}")"
+    trap 'rm -f -- "$stage" "${AUTOSTART:-}"' EXIT
+    autostart_dest="${dest%/*}/autostart"
+    AUTOSTART="$(mktemp -- "${dest%/*}/.labwc-autostart.XXXXXX")"
+    # Minimal Noctalia-friendly rc.xml (based on official Noctalia docs)
+    cat > "$stage" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <labwc_config>
   <core>
@@ -248,81 +246,37 @@ cat > "$CFG" <<'EOF'
 </labwc_config>
 EOF
 
-# Autostart Noctalia (and optional session target)
-cat > "$AUTOSTART" <<'EOF'
+    # Autostart Noctalia (and optional session target)
+    cat > "$AUTOSTART" <<'EOF'
 # Noctalia desktop shell
 noctalia
 
 # Optional: integrate with systemd user session
 # systemctl -q --no-block --user start labwc-session.target
 EOF
-
-chown "$TARGET_USER:$TARGET_GROUP" "$CFG" "$AUTOSTART"
-chmod 644 "$CFG" "$AUTOSTART"
-
-ok "Labwc config written: $CFG"
-ok "Autostart written: $AUTOSTART"
-
-# ---------------------------------------------------------------------------
-# 7. Validate the config
-# ---------------------------------------------------------------------------
-step 7 "Validate Labwc configuration"
-# xmllint checks that the XML is well-formed; labwc validates the element and
-# attribute names itself when it loads the file.
-if ! xmllint --noout "$CFG" 2>/dev/null; then
-    fail "xmllint reported XML errors in $CFG"
-fi
-ok "rc.xml is well-formed XML"
+    xmllint --noout "$stage"
+    bash -n "$AUTOSTART"
+    if [[ -L "$autostart_dest" || ( -e "$autostart_dest" && ! -f "$autostart_dest" ) ]]; then
+        printf 'Refusing to replace non-regular config: %s\n' "$autostart_dest" >&2
+        return 1
+    fi
+    publish_user_config "$stage" "$dest" 644
+    publish_user_config "$AUTOSTART" "$autostart_dest" 644
+)
+as_target_writer write_labwc_config "$CFG" || fail "Labwc config setup failed; see diagnostics above"
+ok "Validated config written: $CFG"
 
 # ---------------------------------------------------------------------------
-# 8. Enable ly on a free TTY
+# 8. Optionally switch the next boot to Ly
 # ---------------------------------------------------------------------------
-step 8 "Configure ly display manager"
-
-LY_TTY=""
-ACTIVE_LY="$(systemctl list-units --type=service --state=active --no-legend 'ly@tty*.service' 2>/dev/null | awk 'NR == 1 { first = $1 } END { print first }')"
-if [[ -n "$ACTIVE_LY" ]]; then
-    LY_TTY="${ACTIVE_LY#ly@tty}"
-    LY_TTY="${LY_TTY%.service}"
-    ok "Reusing active ly instance: ly@tty${LY_TTY}.service"
-elif systemctl is-enabled --quiet ly@tty2.service 2>/dev/null; then
-    LY_TTY=2
-    ok "Reusing enabled ly@tty2.service"
+step 8 "Login manager"
+if [[ "$ENABLE_LY" == true ]]; then
+    switch_to_ly || fail "Ly was not switched successfully; see diagnostics above"
+    LOGIN_NEXT="Keep a recovery TTY available, then reboot and select Labwc in Ly."
 else
-    LY_TTY=2
-    CURRENT_TTY="$(tty | grep -oE '[0-9]+$' || true)"
-    if [[ "$CURRENT_TTY" == "$LY_TTY" ]]; then
-        LY_TTY=3
-        warn "Current terminal is tty${CURRENT_TTY}; using tty${LY_TTY} for ly instead"
-    fi
+    ok "Current login services left unchanged"
+    LOGIN_NEXT="Select Labwc in your existing display manager, or start it from a TTY. To switch to Ly, rerun with --enable-ly."
 fi
-
-# Disable any other display manager that might be enabled.
-for dm in lightdm sddm gdm lxdm xdm slim greetd; do
-    if systemctl list-unit-files "${dm}.service" 2>/dev/null | grep -q "${dm}.service"; then
-        systemctl disable "${dm}.service" >/dev/null 2>&1 || true
-        ok "Disabled conflicting display manager: $dm"
-    fi
-done
-
-LY_CFG=/etc/ly/config.ini
-if [[ -f "$LY_CFG" ]]; then
-    [[ -f "${LY_CFG}.bak" ]] || cp -a "$LY_CFG" "${LY_CFG}.bak"
-    if grep -q '^box_title = ' "$LY_CFG"; then
-        sed -i -E 's|^box_title = .*|box_title = "Labwc + Noctalia"|' "$LY_CFG"
-    else
-        printf '%s\n' 'box_title = "Labwc + Noctalia"' >> "$LY_CFG"
-    fi
-    ok "ly config tuned: $LY_CFG"
-else
-    warn "$LY_CFG not found; ly will use its built-in defaults"
-fi
-
-systemctl enable "ly@tty${LY_TTY}.service"
-systemctl disable "getty@tty${LY_TTY}.service" 2>/dev/null || true
-systemctl disable "autovt@tty${LY_TTY}.service" 2>/dev/null || true
-ok "Enabled  : ly@tty${LY_TTY}.service"
-ok "Disabled : getty@tty${LY_TTY}.service"
 
 # ---------------------------------------------------------------------------
 # 9. Final verification
@@ -336,9 +290,6 @@ for d in Desktop Documents Downloads Music Pictures Public Templates Videos; do
 done
 printf '    %s\n' "user folders   : $([[ $folders_ok == true ]] && echo PASS || echo FAIL)"
 
-printf '    %s\n' "ly service     : $(systemctl is-enabled "ly@tty${LY_TTY}.service" 2>/dev/null || echo unknown)"
-GETTY_STATE="$(systemctl is-enabled "getty@tty${LY_TTY}.service" 2>/dev/null || true)"
-printf '    %s\n' "getty on tty${LY_TTY} : ${GETTY_STATE:-disabled}"
 printf '    %s\n' "labwc binary   : $(command -v labwc)"
 printf '    %s\n' "noctalia       : $(command -v noctalia)"
 printf '    %s\n' "config         : $CFG"
@@ -350,10 +301,8 @@ cat <<EOF
 ${GREEN}Setup complete.${RESET}
 
 Next steps:
-  1. Reboot:              sudo reboot
-  2. At the ly login screen, log in as '${TARGET_USER}' and select 'labwc'
-     from the session menu (detected from labwc.desktop automatically).
-  3. Noctalia autostarts via ~/.config/labwc/autostart
+  $LOGIN_NEXT
+  Noctalia autostarts via ~/.config/labwc/autostart
 
 Useful binds:
   Super+Space / Super+D   Noctalia launcher / search

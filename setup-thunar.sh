@@ -23,6 +23,27 @@ set -euo pipefail
 
 export LC_ALL=C
 
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib/desktop-setup.sh
+source "$SCRIPT_DIR/lib/desktop-setup.sh"
+
+SKIP_SHORTCUTS=false
+while (( $# )); do
+    case "$1" in
+        --no-keybinds) SKIP_SHORTCUTS=true ;;
+        -h|--help)
+            printf 'Usage: sudo bash %s [--no-keybinds]\n' "$0"
+            printf 'Installs Thunar even without Niri or Mango. --no-keybinds leaves existing configs unchanged.\n'
+            exit 0
+            ;;
+        *)
+            printf 'Unknown option: %s (see --help)\n' "$1" >&2
+            exit 2
+            ;;
+    esac
+    shift
+done
+
 step() { printf '\n\033[1;34m==> STEP %s: %s\033[0m\n' "$1" "$2"; }
 ok()   { printf '    \033[1;32m[OK]\033[0m %s\n' "$*"; }
 warn() { printf '    \033[1;33m[WARN]\033[0m %s\n' "$*"; }
@@ -43,7 +64,6 @@ fi
 getent passwd "$TARGET_USER" >/dev/null || fail "User '$TARGET_USER' not found"
 
 TARGET_HOME="$(getent passwd "$TARGET_USER" | cut -d: -f6)"
-TARGET_GROUP="$(id -gn "$TARGET_USER")"
 [[ -d "$TARGET_HOME" ]] || fail "Home '$TARGET_HOME' does not exist"
 
 TARGET_UID="$(id -u "$TARGET_USER")"
@@ -65,6 +85,7 @@ PACKAGES=(
     thunar
     gvfs
     gvfs-mtp
+    udisks2
     thunar-volman
     tumbler
     ffmpegthumbnailer
@@ -93,7 +114,6 @@ else
     touch /etc/samba/smb.conf
     ok "Created empty /etc/samba/smb.conf"
 fi
-chmod 644 /etc/samba/smb.conf
 
 # ArchWiki recommends loading the cifs kernel module after installing
 # cifs-utils/smbclient. Do it now and make it persistent across reboots.
@@ -101,7 +121,7 @@ install -d -m 755 /etc/modules-load.d
 if grep -q '^cifs$' /etc/modules-load.d/cifs.conf 2>/dev/null; then
     ok "cifs module already configured to load at boot"
 else
-    printf 'cifs\n' > /etc/modules-load.d/cifs.conf
+    printf '\ncifs\n' >> /etc/modules-load.d/cifs.conf
     ok "Added cifs to /etc/modules-load.d/cifs.conf"
 fi
 modprobe cifs 2>/dev/null || warn "Could not load cifs module now (will load at next boot)"
@@ -137,99 +157,86 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 4. Configure the compositor (niri and/or MangoWM)
+# 4. Optionally configure Niri and/or MangoWM
 # ---------------------------------------------------------------------------
-step 4 "Add Thunar autostart and Super+E bind (niri and/or MangoWM)"
-
+step 4 "Configure optional Thunar shortcuts"
 CFG="$TARGET_HOME/.config/niri/config.kdl"
 MANGO_CFG="$TARGET_HOME/.config/mango/config.conf"
-FOUND_WM=0
+NIRI_UPDATED=false
+MANGO_UPDATED=false
 
-# --- niri ------------------------------------------------------------------
-if [[ -f "$CFG" ]]; then
-    FOUND_WM=1
+write_niri_thunar_config() (
+    dest="$1"
+    stage="$(mktemp -- "${dest%/*}/.thunar-setup.XXXXXX.kdl")"
+    trap 'rm -f -- "$stage" "${snippet:-}"' EXIT
+    cp -- "$dest" "$stage"
 
-    cp -a "$CFG" "${CFG}.bak.$(date +%Y%m%d%H%M%S)"
-    warn "Existing niri config backed up: ${CFG}.bak.*"
+    if ! grep -qE '^[[:space:]]*spawn-at-startup "thunar" "--daemon"[[:space:]]*$' "$stage"; then
+        printf '\n%s\n' 'spawn-at-startup "thunar" "--daemon"' >> "$stage"
+    fi
 
-    # Start Thunar as a daemon at compositor startup (needed by thunar-volman).
-    if grep -q '^spawn-at-startup "thunar" "--daemon"$' "$CFG"; then
-        ok "niri: Thunar autostart already present"
+    # Only replace a complete single-line bind. Leave complex existing
+    # bindings alone, rather than removing part of a KDL node.
+    sed -i -E '/^[[:space:]]*Mod\+E([[:space:]]|\{).*\{.*\}[[:space:]]*(\/\/.*)?$/d' "$stage"
+    if grep -qE '^[[:space:]]*Mod\+E([[:space:]]|\{|$)' "$stage" ||
+        ! grep -q '^[[:space:]]*binds[[:space:]]*{$' "$stage"; then
+        printf 'The Niri bind needs a manual edit. Leaving %s unchanged.\n' "$dest" >&2
+        return 1
+    fi
+    snippet="$(mktemp -- "${dest%/*}/.thunar-bind.XXXXXX")"
+    printf '    Mod+E { spawn "thunar"; }\n' > "$snippet"
+    sed -i '/^[[:space:]]*binds[[:space:]]*{$/r '"$snippet" "$stage"
+    niri validate -c "$stage"
+    if ! cmp -s -- "$stage" "$dest"; then
+        publish_user_config "$stage" "$dest" "$(stat -c '%a' -- "$dest")"
+    fi
+)
+
+write_mango_thunar_config() (
+    dest="$1"
+    stage="$(mktemp -- "${dest%/*}/.thunar-setup.XXXXXX.conf")"
+    trap 'rm -f -- "$stage"' EXIT
+    cp -- "$dest" "$stage"
+
+    if ! grep -qE '^[[:space:]]*exec_once=thunar([[:space:]]|$)' "$stage"; then
+        printf '\nexec_once=thunar --daemon\n' >> "$stage"
+    fi
+    if ! grep -qE '^[[:space:]]*bind=SUPER,e,spawn,thunar([[:space:]]|$)' "$stage"; then
+        sed -i -E '/^[[:space:]]*bind=SUPER,e,/d' "$stage"
+        printf 'bind=SUPER,e,spawn,thunar\n' >> "$stage"
+    fi
+    mango -c "$stage" -p
+    if ! cmp -s -- "$stage" "$dest"; then
+        publish_user_config "$stage" "$dest" "$(stat -c '%a' -- "$dest")"
+    fi
+)
+
+configure_thunar_shortcuts() {
+    if [[ "$SKIP_SHORTCUTS" == true ]]; then
+        ok "Shortcut configuration skipped (--no-keybinds)"
     else
-        printf '%s\n' 'spawn-at-startup "thunar" "--daemon"' >> "$CFG"
-        ok "niri: autostart line added"
+        if [[ -f "$CFG" ]]; then
+            if command -v niri >/dev/null && as_target_writer write_niri_thunar_config "$CFG"; then
+                NIRI_UPDATED=true
+                ok "Niri: Super+E opens Thunar"
+            else
+                warn "Thunar is installed, but the Niri config was left unchanged."
+            fi
+        fi
+        if [[ -f "$MANGO_CFG" ]]; then
+            if command -v mango >/dev/null && as_target_writer write_mango_thunar_config "$MANGO_CFG"; then
+                MANGO_UPDATED=true
+                ok "Mango: Super+E opens Thunar"
+            else
+                warn "Thunar is installed, but the Mango config was left unchanged."
+            fi
+        fi
+        if [[ ! -f "$CFG" && ! -f "$MANGO_CFG" ]]; then
+            ok "No Niri or Mango config found. Thunar is available from the app launcher."
+        fi
     fi
-
-    # Remove any existing Mod+E bind (e.g. Luciole) so there is no conflict.
-    # The pattern deliberately does NOT match Mod+Escape.
-    sed -i -E '/^[[:space:]]*Mod\+E([ {]|$)/d' "$CFG"
-
-    SNIPPET="$(mktemp)"
-    printf '    Mod+E { spawn "thunar"; }\n' > "$SNIPPET"
-    if grep -q '^[[:space:]]*binds[[:space:]]*{$' "$CFG"; then
-        sed -i '/^[[:space:]]*binds[[:space:]]*{$/r '"$SNIPPET" "$CFG"
-        ok "niri: Mod+E bind added"
-    else
-        warn "niri: could not find a 'binds {' block -- add the Mod+E bind manually"
-    fi
-    rm -f "$SNIPPET"
-    chown "$TARGET_USER:$TARGET_GROUP" "$CFG"
-    chmod 644 "$CFG"
-
-    grep -nE 'spawn-at-startup "thunar"|Mod\+E \{' "$CFG" | sed 's/^/    /'
-fi
-
-# --- MangoWM ---------------------------------------------------------------
-if [[ -f "$MANGO_CFG" ]]; then
-    FOUND_WM=1
-
-    cp -a "$MANGO_CFG" "${MANGO_CFG}.bak.$(date +%Y%m%d%H%M%S)"
-    warn "Existing Mango config backed up: ${MANGO_CFG}.bak.*"
-
-    # Thunar's daemon mode is needed by thunar-volman for USB auto-mounting.
-    if grep -qE '^[[:space:]]*exec_once=thunar([[:space:]]|$)' "$MANGO_CFG"; then
-        ok "Mango: Thunar autostart already present"
-    else
-        printf 'exec_once=thunar --daemon\n' >> "$MANGO_CFG"
-        ok "Mango: autostart line added"
-    fi
-
-    # Replace any existing Super+E bind (e.g. Luciole) to avoid a conflict.
-    if grep -qE '^[[:space:]]*bind=SUPER,e,spawn,thunar([[:space:]]|$)' "$MANGO_CFG"; then
-        ok "Mango: Super+E bind already present"
-    else
-        sed -i -E '/^[[:space:]]*bind=SUPER,e,/d' "$MANGO_CFG"
-        printf 'bind=SUPER,e,spawn,thunar\n' >> "$MANGO_CFG"
-        ok "Mango: Super+E bind added (reload with Super+R or restart Mango)"
-    fi
-    chown "$TARGET_USER:$TARGET_GROUP" "$MANGO_CFG"
-    chmod 644 "$MANGO_CFG"
-
-    grep -nE 'exec_once=thunar|bind=SUPER,e,spawn,thunar' "$MANGO_CFG" | sed 's/^/    /'
-fi
-
-if [[ "$FOUND_WM" -eq 0 ]]; then
-    fail "Neither $CFG nor $MANGO_CFG found -- run setup-niri-noctalia.sh or setup-mango-noctalia.sh first"
-fi
-
-# ---------------------------------------------------------------------------
-# 5. Validate the compositor config(s)
-# ---------------------------------------------------------------------------
-step 5 "Validate compositor configuration"
-
-if [[ -f "$CFG" ]]; then
-    if ! runuser -u "$TARGET_USER" -- niri validate -c "$CFG"; then
-        fail "niri validate reported errors -- see output above"
-    fi
-    ok "niri config is valid"
-fi
-
-if [[ -f "$MANGO_CFG" ]]; then
-    if ! runuser -u "$TARGET_USER" -- mango -c "$MANGO_CFG" -p; then
-        fail "mango -p reported errors -- see output above"
-    fi
-    ok "Mango config is valid"
-fi
+}
+configure_thunar_shortcuts
 
 # ---------------------------------------------------------------------------
 # 6. Verification
@@ -244,28 +251,13 @@ printf '    %s\n' "cifs module     : $(grep -q '^cifs' /proc/modules && echo loa
 printf '    %s\n' "avahi-daemon    : $(systemctl is-active avahi-daemon.service 2>/dev/null || echo unknown)"
 printf '    %s\n' "udisks2         : $(systemctl is-active udisks2.service 2>/dev/null || echo unknown)"
 
-if [[ -f "$CFG" ]]; then
-    printf '    %s\n' "niri validate   : $(runuser -u "$TARGET_USER" -- niri validate -c "$CFG" >/dev/null 2>&1 && echo PASS || echo FAIL)"
-    grep -qE '^[[:space:]]*Mod\+E([[:space:]]|\{).*spawn "thunar"' "$CFG" \
-        && ok "niri Super+E bind -> thunar"
-fi
-if [[ -f "$MANGO_CFG" ]]; then
-    printf '    %s\n' "mango -p        : $(runuser -u "$TARGET_USER" -- mango -c "$MANGO_CFG" -p >/dev/null 2>&1 && echo PASS || echo FAIL)"
-    grep -qE '^[[:space:]]*bind=SUPER,e,spawn,thunar([[:space:]]|$)' "$MANGO_CFG" \
-        && ok "Mango Super+E bind -> thunar"
+if [[ "$NIRI_UPDATED" == true || "$MANGO_UPDATED" == true ]]; then
+    printf '%s\n' 'Log out and back in for the Thunar startup command to take effect.'
 fi
 
 cat <<EOF
 
-\033[1;32mDone.\033[0m
-
-- Thunar installed; Super+E opens it in niri and/or MangoWM.
-- Thunar autostarts in daemon mode on the next login (needed for
-  thunar-volman to auto-mount USB sticks).
-- To apply the autostart right now: log out and back in, or run manually:
-    thunar --daemon &
-  (niri's 'reload-config' does not re-run spawn-at-startup; in Mango,
-   reload the config with Super+R or restart Mango.)
+Done. Thunar is installed. Open it from your app launcher or run thunar.
 
 SMB network shares:
   In Thunar press Ctrl+L and enter:  smb://servername/share
