@@ -20,12 +20,20 @@ systemctl() {
     action="$1"; unit="${2:-}"
     case "$action" in
         list-unit-files)
-            for f in "$tmp/units"/ly@tty*.service; do
+            # No-match wildcard patterns fail on a real systemctl installation.
+            # Regression checks must reject reintroducing these patterns.
+            [[ " $* " != *'ly@tty*.service'* ]] || return 1
+            [[ "${LIST_UNIT_FILES_RC:-0}" == 0 ]] || return "$LIST_UNIT_FILES_RC"
+            for f in "$tmp/units"/*; do
                 [[ -f "$f" ]] || continue
                 printf '%s %s\n' "${f##*/}" "$(<"$f")"
             done
             ;;
-        list-units) printf '%s' "${ACTIVE_LY:-}" ;;
+        list-units)
+            [[ " $* " != *'ly@tty*.service'* ]] || return 1
+            [[ "${LIST_UNITS_RC:-0}" == 0 ]] || return "$LIST_UNITS_RC"
+            printf '%s' "${ACTIVE_LY:-}"
+            ;;
         show) printf '%s\n' "sddm.service" ;;
         is-enabled)
             state=disabled
@@ -52,7 +60,7 @@ reset_units() {
     rm -f -- "$tmp"/units/*
     : > "$tmp/calls"
     printf enabled > "$tmp/units/sddm.service"
-    unset ACTIVE_LY FAIL_ENABLE FAIL_DISABLE
+    unset ACTIVE_LY FAIL_ENABLE FAIL_DISABLE LIST_UNIT_FILES_RC LIST_UNITS_RC
 }
 
 reset_units
@@ -67,6 +75,26 @@ reset_units
 printf enabled > "$tmp/units/ly@tty6.service"
 switch_to_ly
 diff -u <(printf 'disable sddm.service\n') "$tmp/calls"
+
+# Fresh installations have no Ly instance yet; querying all services must
+# succeed even when a wildcard-specific query would return exit status 1.
+reset_units
+LIST_UNIT_FILES_RC=1
+if switch_to_ly > "$tmp/ly.stdout" 2> "$tmp/ly.stderr"; then
+    die "Accepted a failed list-unit-files query"
+fi
+grep -q 'Failed to query systemd service unit files (exit 1).' "$tmp/ly.stderr" ||
+    die "Did not diagnose a list-unit-files failure"
+[[ ! -s "$tmp/calls" ]] || die "Changed services after a failed list-unit-files query"
+
+reset_units
+LIST_UNITS_RC=1
+if switch_to_ly > "$tmp/ly.stdout" 2> "$tmp/ly.stderr"; then
+    die "Accepted a failed list-units query"
+fi
+grep -q 'Failed to query active systemd services (exit 1).' "$tmp/ly.stderr" ||
+    die "Did not diagnose a list-units failure"
+[[ ! -s "$tmp/calls" ]] || die "Changed services after a failed list-units query"
 
 reset_units
 printf enabled > "$tmp/units/ly@tty5.service"
