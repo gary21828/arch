@@ -42,11 +42,23 @@ ly_enablement() {
 switch_to_ly() {
     local enabled active current occupied unit state tty_num dm alias_id
     local -a seen=() changes=() before=() flags=() managers=(lightdm.service sddm.service gdm.service lxdm.service xdm.service slim.service greetd.service)
-    local id failed=false rollback_failed=false
+    local id list_rc failed=false rollback_failed=false
     local -A listed=() seen_manager=()
 
-    enabled="$(systemctl list-unit-files --no-legend --no-pager --type=service 'ly@tty*.service')" || return 1
-    active="$(systemctl list-units --no-legend --no-pager --plain --type=service --state=active 'ly@tty*.service')" || return 1
+    # Enumerate without a pattern: no Ly instances is a valid fresh-install
+    # state. Filter below so a wildcard no-match status cannot mask a failure.
+    list_rc=0
+    enabled="$(systemctl list-unit-files --no-legend --no-pager --type=service)" || list_rc=$?
+    if (( list_rc != 0 )); then
+        printf 'Failed to query systemd service unit files (exit %d).\n' "$list_rc" >&2
+        return 1
+    fi
+    list_rc=0
+    active="$(systemctl list-units --no-legend --no-pager --plain --type=service --state=active)" || list_rc=$?
+    if (( list_rc != 0 )); then
+        printf 'Failed to query active systemd services (exit %d).\n' "$list_rc" >&2
+        return 1
+    fi
     while read -r unit state _; do
         if [[ "$unit" =~ ^ly@tty[0-9]+\.service$ && ( "$state" == enabled || "$state" == enabled-runtime ) ]]; then
             listed["$unit"]=1
